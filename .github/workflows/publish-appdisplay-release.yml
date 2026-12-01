@@ -35,6 +35,7 @@ jobs:
         with:
           ref: ${{ inputs.source-ref }}
           fetch-depth: 0
+          fetch-tags: true
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
@@ -56,10 +57,18 @@ jobs:
               raise SystemExit("Upstream pins disagree with sync state")
           if not sync.is_ancestor(pinned, "HEAD"):
               raise SystemExit(f"Pinned upstream commit {pinned} is not in this revision")
-          version = state["version"]
           expected = sync.appdisplay_version(tag)
-          if not version.startswith(expected):
-              raise SystemExit(f"State version {version} does not belong to upstream {tag}")
+          if not state["version"].startswith(expected):
+              raise SystemExit(f"State version {state['version']} does not belong to upstream {tag}")
+          existing = []
+          for line in sync.git("ls-remote", "--tags", "origin").splitlines():
+              ref = line.split()[-1]
+              if ref.endswith("^{}"):
+                  continue
+              prefix = "refs/tags/"
+              if ref.startswith(prefix):
+                  existing.append(ref[len(prefix):])
+          version = sync.appdisplay_version(tag, existing)
           sha = sync.git("rev-parse", "HEAD^{commit}")
           name = f"Sunshine App Display Profile {version}"
           lines = [f"sha={sha}", f"version={version}", f"name={name}"]

@@ -20,29 +20,37 @@ const DISPLAY_FIELDS = [
   'display-dynamic-resolution-follow-display',
 ]
 
-test('the 1123 editor keeps a Material display-profile section before the advanced gate', () => {
+test('the display-profile sections sit before the advanced gate and match the 2.0 main controls', () => {
   assert.ok(template.includes("t('apps.display_profile_title')"))
   assert.ok(template.includes('appDisplayOutput'))
-  assert.ok(template.includes('fixedValuesEnabled'))
   assert.ok(template.includes('MDisplayCards'))
   assert.ok(template.includes('MPrepSeg'))
   assert.ok(template.includes('MSeg'))
-  assert.ok(template.includes('MExpander'))
+  assert.ok(template.includes('isPrepInherit'))
+  assert.ok(template.includes("t('apps.display_profile_inherit')"))
+  assert.ok(template.includes('displayCopy.prep.revert'))
+  assert.ok(template.includes('displayCopy.sections.modes.policy'))
+  assert.ok(template.includes('displayCopy.sections.hdr.system'))
+  assert.ok(template.includes("t('config.dynamic_resolution_follow_display')"))
   assert.ok(template.includes("t('config.display_device_options_note_windows')"))
+  assert.ok(!template.includes('fixedValuesEnabled'))
+  assert.ok(!template.includes("t('apps.display_profile_advanced_title')"))
   assert.ok(!template.includes('DisplayPreparationPicker'))
   assert.ok(!template.includes('DisplayRuleRadioGroup'))
   assert.ok(!template.includes('NewDisplayOutputSelector'))
+  assert.ok(!template.includes('MModeCard'))
+  assert.ok(!template.includes('MModePicker'))
+  assert.ok(!template.includes('capture_target'))
+  assert.ok(!template.includes('variable_refresh_rate'))
+  assert.ok(!template.includes('vdd_headless'))
   const sectionAt = template.indexOf("t('apps.display_profile_title')")
   const gateAt = template.indexOf('v-if="!showAdvanced"')
   assert.ok(sectionAt > 0 && sectionAt < gateAt)
-  const groupAt = template.indexOf('<MGroup>', sectionAt)
-  const groupEnd = template.indexOf('</MGroup>', groupAt)
-  const group = template.slice(groupAt, groupEnd)
-  assert.ok(group.includes('appResolutionRule'))
-  assert.equal(group.includes('<MFooter'), false)
-  const advancedAt = template.indexOf("t('apps.display_profile_advanced_title')")
-  const sectionEnd = template.indexOf('</MSection>', sectionAt)
-  assert.ok(advancedAt > sectionEnd && advancedAt < gateAt)
+  const policyAt = template.indexOf('displayCopy.sections.modes.policy')
+  const hdrAt = template.indexOf('displayCopy.sections.hdr.system')
+  assert.ok(policyAt > sectionAt && policyAt < gateAt)
+  assert.ok(hdrAt > policyAt && hdrAt < gateAt)
+  assert.ok(template.includes('appResolutionRule === \'manual\'') || template.includes('appResolutionRule === "manual"'))
 })
 
 test('every saved display-profile field is still bound and normalized on save', () => {
@@ -99,6 +107,7 @@ function displayEditorKeys() {
       key.startsWith('apps.display_profile_')
       || key.startsWith('config.display_device_')
       || key === 'config.output_name_windows'
+      || key === 'config.dynamic_resolution_follow_display'
       || key === '_common.cancel'
     ) {
       if (key.includes('${mode}')) {
@@ -111,11 +120,17 @@ function displayEditorKeys() {
   return [...keys].sort()
 }
 
-test('resolution and refresh follow-client segments use the short existing label, not raw $tp keys', () => {
-  assert.ok(script.includes("t('apps.display_profile_follow_client')"))
+test('resolution and refresh segments use main policy labels plus inherit, not $tp or stored automatic/manual modes', () => {
+  assert.ok(script.includes('displayCopy.value.policy.follow'))
+  assert.ok(script.includes('displayCopy.value.policy.fixed'))
+  assert.ok(script.includes('displayCopy.value.policy.manual'))
+  assert.ok(script.includes("t('apps.display_profile_inherit')"))
+  assert.ok(script.includes('displayRuleUi'))
+  assert.ok(script.includes('applyDisplayRule'))
   assert.equal(script.includes("$tp('config.resolution_change_automatic')"), false)
   assert.equal(script.includes("$tp('config.refresh_rate_change_automatic')"), false)
   assert.equal(script.includes('$tp('), false)
+  assert.equal(script.includes("'automatic'"), false)
 })
 
 test('every display-profile editor i18n key exists in all locales', () => {

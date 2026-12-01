@@ -64,3 +64,28 @@ export function normalizeAppDisplayProfile(app) {
   }
   return normalized
 }
+
+/**
+ * UI rule for resolution / refresh rate: 跟随全局 / 跟随客户端 / 保持当前值 / 自定义.
+ * 自定义 is indicated only by a filled fixed value. The stored mode stays
+ * '', 'no_operation', or 'client' — never 'automatic' or 'manual'.
+ */
+export function displayRuleUi(mode, fixedValue) {
+  if (String(fixedValue ?? '').trim()) return 'manual'
+  if (mode === 'no_operation') return 'no_operation'
+  if (mode === 'client') return 'follow_client'
+  return 'inherit'
+}
+
+/**
+ * Apply a UI rule choice to the stored mode + fixed-value pair.
+ * Selecting 自定义 keeps the existing stored mode (and any fixed value).
+ * Leaving 自定义 clears the fixed value and writes the matching mode.
+ */
+export function applyDisplayRule(ui, currentMode = '', currentFixed = '') {
+  const mode = ['', 'no_operation', 'client'].includes(currentMode) ? currentMode : ''
+  if (ui === 'manual') return { mode, fixed: currentFixed || '' }
+  if (ui === 'no_operation') return { mode: 'no_operation', fixed: '' }
+  if (ui === 'follow_client') return { mode: 'client', fixed: '' }
+  return { mode: '', fixed: '' }
+}

@@ -89,46 +89,51 @@
             <MBanner v-if="formData['display-target'] === 'virtual' && formData['display-device-prep'] === 'ensure_only_display'" tone="warning" icon="warning">
               {{ t('apps.display_profile_exclusive_warning') }}
             </MBanner>
+            <div class="apps-prep-inherit">
+              <MButton size="sm" :variant="isPrepInherit ? 'tonal' : 'text'" icon="sync" :aria-pressed="isPrepInherit" @click="formData['display-device-prep'] = ''">{{ t('apps.display_profile_inherit') }}</MButton>
+            </div>
             <MPrepSeg v-model="formData['display-device-prep']" :label="t('config.display_device_prep_windows')" :options="topologyOptions" />
             <MFooter>{{ topologyEffect }}</MFooter>
-            <MExpander :title="t('config.display_device_options_note_windows')">
-              <MFooter>{{ t('config.display_device_options_note_desc_windows') }}</MFooter>
-            </MExpander>
+            <MFooter v-if="formData['display-device-prep'] && formData['display-device-prep'] !== 'no_operation'">{{ displayCopy.prep.revert }}</MFooter>
             <MGroup>
-              <MItem :title="t('apps.display_profile_resolution')" :text="resHintText" icon="aspect_ratio" stack>
-                <template #control>
-                  <MSeg v-model="appResolutionRule" block :label="t('apps.display_profile_resolution')" :options="resolutionRuleOptions" :disabled="hasFixedResolution" />
-                </template>
-              </MItem>
-              <MItem :title="t('apps.display_profile_refresh_rate')" :text="rrHintText" icon="speed" stack>
-                <template #control>
-                  <MSeg v-model="appRefreshRateRule" block :label="t('apps.display_profile_refresh_rate')" :options="refreshRuleOptions" :disabled="hasFixedRefreshRate" />
-                </template>
-              </MItem>
               <MItem :title="t('apps.display_profile_disconnect')" icon="link_off" stack>
                 <template #control>
                   <MSeg v-model="formData['display-disconnect-action']" block :label="t('apps.display_profile_disconnect')" :options="disconnectOptions" />
                 </template>
               </MItem>
-              <MItem :title="t('apps.display_profile_dynamic_follow')" icon="sync" stack>
-                <template #control>
-                  <MSeg v-model="formData['display-dynamic-resolution-follow-display']" block :label="t('apps.display_profile_dynamic_follow')" :options="dynamicFollowOptions" />
-                </template>
-              </MItem>
             </MGroup>
+            <MExpander :title="t('config.display_device_options_note_windows')">
+              <MFooter>{{ t('config.display_device_options_note_desc_windows') }}</MFooter>
+            </MExpander>
           </template>
         </MSection>
-        <MExpander v-if="hasForcedDisplayProfile" v-model:open="advancedOpen" :title="t('apps.display_profile_advanced_title')" :text="t('apps.display_profile_advanced_sub')">
+        <MSection v-if="hasForcedDisplayProfile" :title="displayCopy.sections.modes.policy">
           <MGroup>
-            <MSwitchItem v-model="fixedValuesEnabled" :title="t('apps.display_profile_fixed_resolution')" :text="t('apps.display_profile_fixed_refresh_rate')" />
-            <template v-if="fixedValuesEnabled">
-              <MFieldItem v-model.trim="formData['display-resolution']" :label="t('apps.display_profile_fixed_resolution')" :supporting="t('apps.display_profile_advanced_res_note')" :error="resolutionFieldError" placeholder="2560x1440" />
-              <MFieldItem v-model.trim="formData['display-refresh-rate']" :label="t('apps.display_profile_fixed_refresh_rate')" :error="refreshFieldError" placeholder="60" />
-            </template>
+            <MItem :title="displayCopy.policy.resolution" :text="resHintText" icon="aspect_ratio" stack>
+              <template #control>
+                <MSeg v-model="appResolutionRule" block :label="displayCopy.policy.resolution" :options="resolutionRuleOptions" />
+              </template>
+            </MItem>
+            <MFieldItem v-if="appResolutionRule === 'manual'" v-model.trim="formData['display-resolution']" :label="displayCopy.policy.manualResolution" :supporting="t('apps.display_profile_advanced_res_note')" :error="resolutionFieldError" placeholder="2560x1440" />
+            <MItem :title="displayCopy.policy.refresh" :text="rrHintText" icon="speed" stack>
+              <template #control>
+                <MSeg v-model="appRefreshRateRule" block :label="displayCopy.policy.refresh" :options="refreshRuleOptions" />
+              </template>
+            </MItem>
+            <MFieldItem v-if="appRefreshRateRule === 'manual'" v-model.trim="formData['display-refresh-rate']" :label="displayCopy.policy.manualRefresh" :error="refreshFieldError" placeholder="59.95" />
+            <MItem :title="t('config.dynamic_resolution_follow_display')" icon="sync" stack>
+              <template #control>
+                <MSeg v-model="formData['display-dynamic-resolution-follow-display']" block :label="t('config.dynamic_resolution_follow_display')" :options="dynamicFollowOptions" />
+              </template>
+            </MItem>
+          </MGroup>
+        </MSection>
+        <MSection v-if="hasForcedDisplayProfile" :title="displayCopy.sections.hdr.system">
+          <MGroup>
             <MChoiceItem v-model="formData['display-hdr']" :title="t('apps.display_profile_fixed_hdr')" :options="hdrOptions" :cancel-label="t('_common.cancel')" />
           </MGroup>
           <MFooter>{{ t('apps.display_profile_advanced_hdr_note') }}</MFooter>
-        </MExpander>
+        </MSection>
       </template>
 
       <!-- advanced (expert): shown after the person confirms, or at once when the application already uses one of them -->
@@ -217,6 +222,8 @@ import CommandTable from './CommandTable.vue'
 import ImageSelector from './ImageSelector.vue'
 import { MBanner, MButton, MChip, MChoiceItem, MDialog, MDisplayCards, MExpander, MField, MFieldItem, MFooter, MGroup, MIcon, MIconButton, MInfo, MItem, MPage, MPrepSeg, MSection, MSeg, MSwitchItem, displayTreeTexts } from 'foundation-ui/vue'
 import { prepChoices } from '../composables/displayPrep.js'
+import { gdiNameOf } from '../composables/useDisplayLive.js'
+import { vddPhysicalDisplays } from 'foundation-ui/settings/index.js'
 import { createFileSelector } from '../utils/fileSelection.js'
 import { apiPostJson } from '../utils/apiFetch.js'
 import { deepClone } from '../utils/helpers.js'
@@ -227,7 +234,7 @@ import { useSparxieCopy } from '../composables/useSparxieCopy.js'
 import { DEFAULT_CATALOG } from '../utils/sparxie/model.js'
 import { getImagePreviewUrl } from '../utils/imageUtils.js'
 import { COVER_STYLE_AUTO, appCoverChoice, coverAppId, isPlaceholderImagePath, coverPreviewUrl, coverSourceOf, isCoverStyle, normalizeCoverStyle, withoutCoverReport } from '../utils/generatedCover.js'
-import { normalizeAppDisplayProfile, validDisplayResolution, validDisplayRefreshRate } from '../utils/appDisplayProfile.js'
+import { applyDisplayRule, displayRuleUi, normalizeAppDisplayProfile, validDisplayResolution, validDisplayRefreshRate } from '../utils/appDisplayProfile.js'
 import { hostData } from '../composables/hostData.js'
 
 const DEFAULT_FORM_DATA = Object.freeze({
@@ -413,17 +420,18 @@ const displayOutputCards = computed(() => {
   const cards = [
     { id: '__inherit__', kind: 'auto', title: t('apps.display_profile_inherit') },
     { id: '__physical__', kind: 'physical', title: t('apps.display_profile_physical') },
-    { id: 'ZakoHDR', kind: 'virtual', title: t('apps.display_profile_virtual') },
+    { id: 'ZakoHDR', kind: 'virtual', title: displayCopy.value.display.virtual },
   ]
   for (const device of displayDevices.value) {
     const data = String(device?.data || '')
     if (/FRIENDLY NAME:\s*Zako HDR/i.test(data) || device.device_id === 'ZakoHDR') continue
-    const display = data.match(/DISPLAY NAME:\s*(\S+)/i)?.[1] || ''
+    const [info] = vddPhysicalDisplays({ display_devices: [device] })
+    const gdi = gdiNameOf(data)
     cards.push({
       id: device.device_id,
       kind: 'physical',
-      title: friendlyDisplayName(device),
-      text: display.replace(/^\\\\\.\\/, ''),
+      title: info?.name || friendlyDisplayName(device),
+      text: gdi.replace(/^\\\\\.\\/, ''),
       primary: /DEVICE STATE:\s*PRIMARY/i.test(data),
     })
   }
@@ -433,6 +441,7 @@ const displayOutputCards = computed(() => {
   }
   return cards
 })
+const isPrepInherit = computed(() => !formData.value?.['display-device-prep'])
 const topologyOptions = computed(() => {
   const current = formData.value?.['display-device-prep'] || ''
   const modes = prepChoices({
@@ -440,36 +449,21 @@ const topologyOptions = computed(() => {
     virtual: formData.value?.['display-target'] === 'virtual',
     current,
   })
-  return [
-    { value: '', label: t('apps.display_profile_inherit') },
-    ...modes.map((value) => ({ value, label: displayCopy.value.prep[value] })),
-  ]
+  return modes.map((value) => ({ value, label: displayCopy.value.prep[value] }))
 })
 const topologyEffect = computed(() => {
   const mode = formData.value?.['display-device-prep']
   if (!mode) return t('apps.display_profile_inherit')
   return displayCopy.value.prep.effect?.[mode] || t(`config.display_device_prep_${mode}_desc_windows`)
 })
-const displayRuleModes = Object.freeze({
-  '': 'inherit',
-  no_operation: 'no_operation',
-  client: 'follow_client',
-})
-const displayRuleValue = (mode) => {
-  if (mode === 'no_operation') return 'no_operation'
-  if (mode === 'follow_client') return 'client'
-  return ''
-}
-const resolutionRuleOptions = computed(() => [
+const policyRuleOptions = computed(() => [
   { value: 'inherit', label: t('apps.display_profile_inherit') },
-  { value: 'no_operation', label: t('apps.display_profile_no_operation') },
-  { value: 'follow_client', label: t('apps.display_profile_follow_client') },
+  { value: 'follow_client', label: displayCopy.value.policy.follow },
+  { value: 'no_operation', label: displayCopy.value.policy.fixed },
+  { value: 'manual', label: displayCopy.value.policy.manual },
 ])
-const refreshRuleOptions = computed(() => [
-  { value: 'inherit', label: t('apps.display_profile_inherit') },
-  { value: 'no_operation', label: t('apps.display_profile_no_operation') },
-  { value: 'follow_client', label: t('apps.display_profile_follow_client') },
-])
+const resolutionRuleOptions = policyRuleOptions
+const refreshRuleOptions = policyRuleOptions
 const hdrOptions = computed(() => [
   { value: '', label: t('apps.display_profile_fixed_hdr_inherit') },
   { value: 'client', label: t('apps.display_profile_follow_client') },
@@ -487,46 +481,40 @@ const dynamicFollowOptions = computed(() => [
   { value: 'enabled', label: t('apps.display_profile_enabled') },
   { value: 'disabled', label: t('apps.display_profile_disabled') },
 ])
-const hasFixedResolution = computed(() => Boolean(formData.value?.['display-resolution']?.trim()))
-const hasFixedRefreshRate = computed(() => Boolean(formData.value?.['display-refresh-rate']?.trim()))
-const fixedValuesEnabled = ref(false)
-const advancedOpen = ref(false)
-watch(fixedValuesEnabled, (enabled) => {
-  if (!enabled && formData.value) {
-    formData.value['display-resolution'] = ''
-    formData.value['display-refresh-rate'] = ''
-  }
-})
 const appResolutionRule = computed({
-  get: () => displayRuleModes[formData.value?.['display-resolution-mode']] || 'inherit',
-  set: (mode) => {
-    formData.value['display-resolution-mode'] = displayRuleValue(mode)
+  get: () => displayRuleUi(formData.value?.['display-resolution-mode'], formData.value?.['display-resolution']),
+  set: (ui) => {
+    const next = applyDisplayRule(ui, formData.value['display-resolution-mode'], formData.value['display-resolution'])
+    formData.value['display-resolution-mode'] = next.mode
+    formData.value['display-resolution'] = next.fixed
   },
 })
 const appRefreshRateRule = computed({
-  get: () => displayRuleModes[formData.value?.['display-refresh-rate-mode']] || 'inherit',
-  set: (mode) => {
-    formData.value['display-refresh-rate-mode'] = displayRuleValue(mode)
+  get: () => displayRuleUi(formData.value?.['display-refresh-rate-mode'], formData.value?.['display-refresh-rate']),
+  set: (ui) => {
+    const next = applyDisplayRule(ui, formData.value['display-refresh-rate-mode'], formData.value['display-refresh-rate'])
+    formData.value['display-refresh-rate-mode'] = next.mode
+    formData.value['display-refresh-rate'] = next.fixed
   },
 })
 const displayProfileValid = computed(() => {
   if (!formData.value?.['display-target']) return true
-  if (hasFixedResolution.value && !validDisplayResolution(formData.value['display-resolution'])) return false
-  if (hasFixedRefreshRate.value && !validDisplayRefreshRate(formData.value['display-refresh-rate'])) return false
+  if (appResolutionRule.value === 'manual' && !validDisplayResolution(formData.value['display-resolution'] || '')) return false
+  if (appRefreshRateRule.value === 'manual' && !validDisplayRefreshRate(formData.value['display-refresh-rate'] || '')) return false
   return true
 })
-const resolutionFieldError = computed(() => (hasFixedResolution.value && !validDisplayResolution(formData.value['display-resolution']) ? t('apps.display_profile_fixed_resolution') : ''))
-const refreshFieldError = computed(() => (hasFixedRefreshRate.value && !validDisplayRefreshRate(formData.value['display-refresh-rate']) ? t('apps.display_profile_fixed_refresh_rate') : ''))
+const resolutionFieldError = computed(() => (appResolutionRule.value === 'manual' && !validDisplayResolution(formData.value['display-resolution'] || '') ? t('apps.display_profile_fixed_resolution') : ''))
+const refreshFieldError = computed(() => (appRefreshRateRule.value === 'manual' && !validDisplayRefreshRate(formData.value['display-refresh-rate'] || '') ? t('apps.display_profile_fixed_refresh_rate') : ''))
 const resHintText = computed(() => {
-  if (hasFixedResolution.value) return t('apps.display_profile_fixed_override_hint', { value: formData.value['display-resolution'] })
-  const rule = appResolutionRule.value
-  if (rule === 'no_operation') return t('apps.display_profile_resolution_ignore_hint')
-  if (rule === 'follow_client') return t('apps.display_profile_resolution_follow_hint')
+  if (appResolutionRule.value === 'manual' && formData.value['display-resolution']) return t('apps.display_profile_fixed_override_hint', { value: formData.value['display-resolution'] })
+  if (appResolutionRule.value === 'no_operation') return t('apps.display_profile_resolution_ignore_hint')
+  if (appResolutionRule.value === 'follow_client') return t('apps.display_profile_resolution_follow_hint')
   return ''
 })
 const rrHintText = computed(() => {
-  if (hasFixedRefreshRate.value) return t('apps.display_profile_fixed_override_hint', { value: `${formData.value['display-refresh-rate']} Hz` })
+  if (appRefreshRateRule.value === 'manual' && formData.value['display-refresh-rate']) return t('apps.display_profile_fixed_override_hint', { value: `${formData.value['display-refresh-rate']} Hz` })
   if (appRefreshRateRule.value === 'follow_client') return t('apps.display_profile_refresh_rate_follow_hint')
+  if (appRefreshRateRule.value === 'no_operation') return t('apps.display_profile_resolution_ignore_hint')
   return ''
 })
 // ---- end App Display Profile ----
@@ -614,8 +602,6 @@ const ensureDefaultValues = () => {
 const initializeForm = (app) => {
   formData.value = { ...DEFAULT_FORM_DATA, ...deepClone(app) }
   ensureDefaultValues()
-  fixedValuesEnabled.value = Boolean(formData.value['display-resolution']?.trim() || formData.value['display-refresh-rate']?.trim())
-  advancedOpen.value = fixedValuesEnabled.value || Boolean(formData.value['display-hdr'])
   validation.value = {}
   imageError.value = ''
   initialSnapshot.value = JSON.stringify(formData.value)
@@ -923,6 +909,7 @@ onBeforeUnmount(() => { stopConfig(); cleanup() })
   background: var(--md-sys-color-surface-container-high);
   box-shadow: 0 2px 10px rgb(0 0 0 / 0.18);
 }
+.apps-prep-inherit { display: flex; align-items: center; margin: 0 0 8px; }
 .apps-savebar__fill { flex: 1; }
 /* a narrow pane with long labels (German Abbrechen/Speichern beside a status line): the buttons are nowrap, so the status takes its own row above them instead of the bar pushing out of the pane */
 .apps-savebar .apps-savebar__fill { flex: 0 1 0%; }

@@ -13,10 +13,29 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $pins = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'installer-inputs.json') | ConvertFrom-Json
 
-function Get-Pinned([string]$Url, [string]$Path, [string]$Sha256) {
-    Invoke-WebRequest -Uri $Url -OutFile $Path -MaximumRetryCount 4 -RetryIntervalSec 5
+function Assert-Digest([string]$Path, [string]$Sha256) {
     $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual -ne $Sha256) { throw "sha256 mismatch for ${Url}: expected $Sha256, got $actual" }
+    if ($actual -ne $Sha256) { throw "sha256 mismatch for ${Path}: expected $Sha256, got $actual" }
+}
+
+function Get-PortableGui($Pin, [string]$Zip, [string]$GuiDir) {
+    Invoke-WebRequest -Uri $Pin.url -OutFile $Zip -MaximumRetryCount 4 -RetryIntervalSec 5
+    if ((Get-Item -LiteralPath $Zip).Length -ne $Pin.size) { throw 'Pinned portable ZIP size mismatch' }
+    Assert-Digest $Zip $Pin.sha256
+    $archive = [IO.Compression.ZipFile]::OpenRead($Zip)
+    try {
+        New-Item -ItemType Directory -Path $GuiDir | Out-Null
+        foreach ($name in @('sunshine-gui.exe', 'alkaidlab-plugin-stylus.dll')) {
+            $member = "Sunshine/assets/gui/$name"
+            $entries = @($archive.Entries | Where-Object { $_.FullName.Replace('\', '/') -ceq $member })
+            if ($entries.Count -ne 1) { throw "Expected one $member in the pinned portable ZIP" }
+            $path = Join-Path $GuiDir $name
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $path)
+            Assert-Digest $path $Pin.files.$name
+        }
+    } finally {
+        $archive.Dispose()
+    }
 }
 
 if (Test-Path -LiteralPath $Destination) { throw 'Choose a fresh destination' }
@@ -30,9 +49,26 @@ if ($Matches[1] -ne $pins.gui.commit) {
 }
 
 $guiZip = Join-Path $Destination $pins.gui.asset
-Get-Pinned "https://github.com/$($pins.gui.repository)/releases/download/$($pins.gui.tag)/$($pins.gui.asset)" $guiZip $pins.gui.sha256
-Expand-Archive -LiteralPath $guiZip -DestinationPath (Join-Path $Destination 'gui')
-Remove-Item -LiteralPath $guiZip
+$guiDir = Join-Path $Destination 'gui'
+$primaryUrl = "https://github.com/$($pins.gui.repository)/releases/download/$($pins.gui.tag)/$($pins.gui.asset)"
+try {
+    $portable = $null
+    try {
+        Invoke-WebRequest -Uri $primaryUrl -OutFile $guiZip -MaximumRetryCount 4 -RetryIntervalSec 5
+    } catch {
+        $portable = $pins.gui.portableFallback
+        if ($_.Exception.Response.StatusCode -ne 404 -or !$portable -or $portable.panelCommit -ne $pins.gui.commit) { throw }
+    }
+    if ($portable) {
+        Write-Output "Panel asset returned 404. Fetching its GUI from the pinned Sunshine portable release."
+        Get-PortableGui $portable $guiZip $guiDir
+    } else {
+        Assert-Digest $guiZip $pins.gui.sha256
+        Expand-Archive -LiteralPath $guiZip -DestinationPath $guiDir
+    }
+} finally {
+    if (Test-Path -LiteralPath $guiZip) { Remove-Item -LiteralPath $guiZip }
+}
 foreach ($name in @('sunshine-gui.exe', 'alkaidlab-plugin-stylus.dll')) {
     $file = Get-Item -LiteralPath (Join-Path $Destination "gui/$name")
     if ($file.Length -eq 0) { throw "Empty required GUI file: $name" }

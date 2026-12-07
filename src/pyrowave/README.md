@@ -111,8 +111,12 @@ Vulkan 的 `VkHdrMetadataEXT` 没有独立的 `maxFullFrameLuminance` 字段；�
 
 ## 探针与失败边界
 
-`is_server_runtime_available()` 缓存默认 Vulkan 设备、API 版本和基础互操作结果，
-用于避免在 SDP 生成阶段反复初始化运行库。它不会验证：
+`is_server_runtime_available()` 把默认 Vulkan 设备、API 版本和基础互操作的检查放进
+`tools/alkaidlab_pyrowave_probe.exe` 子进程执行一次并缓存结果：主机进程不再在 RTSP 线程
+内初始化 Vulkan，第三方隐式层的崩溃或挂死最多让 PyroWave
+广告消失。DESCRIBE 的广告在探测失败前保持乐观（客户端能力要到 ANNOUNCE 才对主机
+可见），探测只在客户端实际选择 PyroWave 时触发；探测失败后本进程内停止广告，客户端
+下一次连接回落传统格式。探测子进程有 5 秒等待上限，超时被终止。它不会验证：
 
 - 当前捕获显示器对应的 GPU LUID；
 - 当前 D3D11 共享纹理、三个 Y/U/V 平面和 fence；
@@ -125,6 +129,10 @@ Surface、尺寸和实际 Vulkan 创建预检，避免仅凭默认设备探针�
 会话。
 
 ### 诊断与性能记录
+
+Windows GPU 的 SDR 和静态 HDR 会话自动使用渐进输出。GPU 先给出低频编码块和最终帧长度，主机可提前发出完整的 PYRF 数据包。读取失败且 GPU 已归还纹理时，后续帧改用整帧输出。GPU 后端需要重建时，主机会为这个会话尝试一次新的整帧 GPU 编码器。如果仍失败，就按该会话的 HDR、滤镜和共享捕获条件决定能否回退到 CPU。CPU 编码和动态 HDR 使用整帧输出。
+
+性能快照中的 `pyrowave.prefixes_submitted` 表示主机已向 UDP 或 Direct USB 队列完整提交的前缀数。如果广播线程来不及取前缀，完整帧会直接替换它。对比两种模式时，应使用同一场景、码率和客户端，分别记录首个图像包、完整解码与首次呈现的 P95。
 
 D3D11/Vulkan 资源导入、fence、颜色合同、编码、分包和客户端 Surface/交换链失败
 都会在本地日志中记录阶段、API/Vulkan 返回码以及必要的帧号、尺寸、码流大小或块数。

@@ -234,7 +234,10 @@ view_json() {
     }
   }
   j += "]";
-  const char *failure = v.failure == fail_kind::driver ? "driver" : v.failure == fail_kind::service ? "service" : "generic";
+  const char *failure = v.failure == fail_kind::driver   ? "driver"
+                        : v.failure == fail_kind::service ? "service"
+                        : v.failure == fail_kind::old_nsis ? "old_nsis"
+                                                          : "generic";
   j += ",\"failure\":" + (v.page == pg::failed ? "\"" + std::string(failure) + "\"" : std::string("null"));
   j += ",\"exitCode\":" + std::to_string(v.exit_code);
   j += ",\"runId\":" + json_text(utf8(g_run.id));
@@ -575,6 +578,10 @@ int
 web_main() {
   if (!webview2_runtime_present()) {
     web_log("no WebView2 Runtime: native window");
+    return kWebFallback;
+  }
+  if (vnc_server_running()) {
+    web_log("a VNC server is running: native window (the transparent web window is not seen by every VNC capture)");
     return kWebFallback;
   }
   g_run.self = module_path();

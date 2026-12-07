@@ -29,6 +29,7 @@
 #include <wincrypt.h>
 #include <winhttp.h>
 #include <softpub.h>
+#include <tlhelp32.h>
 #include <wintrust.h>
 
 #include <algorithm>
@@ -48,6 +49,7 @@
 #include "installer_guide.h"
 #include "installer_json.h"
 #include "installer_maintenance.h"
+#include "installer_remote_capture.h"
 #include "installer_state.h"
 #include "installer_ui.h"
 #include "installer_webview2.h"
@@ -287,6 +289,22 @@ namespace {
     for (const REGSAM view : { KEY_WOW64_64KEY, KEY_WOW64_32KEY })
       if (has(HKEY_LOCAL_MACHINE, machine, view) || has(HKEY_CURRENT_USER, user, view)) return true;
     return false;
+  }
+
+  // A VNC server is running on this machine, in any session (Toolhelp lists every process; see installer_remote_capture.h).
+  // FOUNDATION_SETUP_IGNORE_VNC keeps the web front end whatever is running; --native selects the native window by hand.
+  bool
+  vnc_server_running() {
+    if (GetEnvironmentVariableW(L"FOUNDATION_SETUP_IGNORE_VNC", nullptr, 0) != 0) return false;
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W entry {};
+    entry.dwSize = sizeof(entry);
+    bool found = false;
+    for (BOOL more = Process32FirstW(snapshot, &entry); more && !found; more = Process32NextW(snapshot, &entry))
+      found = installer_remote_capture::is_vnc_server(entry.szExeFile);
+    CloseHandle(snapshot);
+    return found;
   }
 
   struct winhttp_handle {
@@ -541,6 +559,42 @@ namespace {
     return ok;
   }
 
+  // A live old NSIS Sunshine entry: an uninstall registry key (either registry view) whose
+  // UninstallString still points at an existing Uninstall.exe, matching the engine's own
+  // DetectOldNSISInstall / GetLiveOldNSISUninstallString pair.
+  bool
+  old_nsis_uninstaller_present() {
+    const auto live = [](HKEY root, REGSAM view, const wchar_t *key) {
+      HKEY handle = nullptr;
+      if (RegOpenKeyExW(root, key, 0, KEY_QUERY_VALUE | view, &handle) != ERROR_SUCCESS) return false;
+      wchar_t buffer[1024] {};
+      DWORD size = sizeof(buffer) - sizeof(wchar_t);
+      DWORD type = 0;
+      const bool read = RegQueryValueExW(handle, L"UninstallString", nullptr, &type,
+        reinterpret_cast<LPBYTE>(buffer), &size) == ERROR_SUCCESS && type == REG_SZ;
+      RegCloseKey(handle);
+      if (!read) return false;
+      std::wstring value(buffer);
+      const size_t begin = value.find_first_not_of(L" \t");
+      if (begin == std::wstring::npos) return false;
+      std::wstring path;
+      if (value[begin] == L'"') {
+        const size_t close = value.find(L'"', begin + 1);
+        path = close == std::wstring::npos ? value.substr(begin + 1) : value.substr(begin + 1, close - begin - 1);
+      } else {
+        const size_t space = value.find_first_of(L" \t", begin);
+        path = space == std::wstring::npos ? value.substr(begin) : value.substr(begin, space - begin);
+      }
+      const DWORD attributes = GetFileAttributesW(path.c_str());
+      return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+    };
+    for (const REGSAM view : { KEY_WOW64_64KEY, KEY_WOW64_32KEY }) {
+      if (live(HKEY_LOCAL_MACHINE, view, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sunshine")) return true;
+      if (live(HKEY_LOCAL_MACHINE, view, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sunshine")) return true;
+    }
+    return false;
+  }
+
   bool
   run_engine(const std::wstring &engine, const std::wstring &log_path, const std::wstring &run_dir,
     const std::wstring &run_id, DWORD *exit_code) {
@@ -556,19 +610,56 @@ namespace {
       command += L" /MERGETASKS=\"desktopicon\"";
     else if (g_run.tasks == L"none")
       command += L" /MERGETASKS=\"!desktopicon\"";
+    // The engine refuses silent runs while a live old NSIS uninstaller is present. The shell only
+    // starts an engine for an install or update a person asked for in the setup UI (or from the
+    // panel's updater), so it passes that click as consent and the engine migrates the old
+    // version instead of stopping. A raw silent engine run without the shell keeps its guard.
+    if (old_nsis_uninstaller_present()) command += L" /SUNSHINE_NSIS_CONSENT=1";
     std::vector<wchar_t> command_line(command.begin(), command.end());
     command_line.push_back(L'\0');
+    // The engine's life is bound to this worker: if the worker is killed mid-install, this job's
+    // handle closes and Windows ends the engine, and anything it started, with it, so the worker
+    // that takes over the abandoned mutex never meets a running engine. On a normal exit the
+    // handle closes after the engine has finished, when there is nothing left to kill. The service
+    // and the host are started by the Service Control Manager, so they are not in the job and
+    // survive the worker as they must. The engine is created suspended and enters the job before
+    // its first instruction: created running, it could outlive a worker that died between the two
+    // calls. A worker without the job does not install: its engine would outlive it unbound.
+    HANDLE engine_job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_limits {};
+    job_limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    const bool job_ready = engine_job != nullptr &&
+                           SetInformationJobObject(engine_job, JobObjectExtendedLimitInformation, &job_limits, sizeof(job_limits)) != FALSE;
     STARTUPINFOW startup {};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process {};
-    if (!CreateProcessW(engine.c_str(), command_line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-          run_dir.c_str(), &startup, &process)) {
+    if (!job_ready) {
+      if (engine_job) CloseHandle(engine_job);
       return false;
     }
+    if (!CreateProcessW(engine.c_str(), command_line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
+          run_dir.c_str(), &startup, &process)) {
+      CloseHandle(engine_job);
+      return false;
+    }
+    if (!AssignProcessToJobObject(engine_job, process.hProcess)) {
+      // The engine exists but is not bound to this worker's life: end it rather than let it run
+      // unbound, and report the start as failed.
+      TerminateProcess(process.hProcess, ERROR_PROCESS_ABORTED);
+      WaitForSingleObject(process.hProcess, INFINITE);
+      CloseHandle(process.hThread);
+      CloseHandle(process.hProcess);
+      CloseHandle(engine_job);
+      return false;
+    }
+    // The engine's scripts and driver helpers are children of the engine, so they stay in the job
+    // too and end with the worker if it dies.
+    ResumeThread(process.hThread);
     WaitForSingleObject(process.hProcess, INFINITE);
     const bool got_code = GetExitCodeProcess(process.hProcess, exit_code) != FALSE;
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
+    CloseHandle(engine_job);
     return got_code;
   }
 
@@ -639,8 +730,41 @@ namespace {
     g_run.directory = selftest ? g_run.selftest_directory : root + L"\\" + id;
     g_run.events = g_run.directory + L"\\events.jsonl";
     g_run.result = g_run.directory + L"\\install-result.json";
-    if (!make_directory_tree(g_run.directory) || (!selftest && !protect_run_directory(g_run.directory))) return 5;
     const std::string id_utf8(id.begin(), id.end());
+    // One engine at a time on this machine. Two engines installing side by side replace each other's
+    // files mid-copy, and the loser rolls back with Inno exit code 5, which the window reports as
+    // "the installer engine stopped". Whatever started two workers (a double click on the window,
+    // the Panel's updater and a person, two scripts), this worker waits here until the earlier one
+    // has released the engine, then installs as planned. A worker that died mid-install leaves the
+    // mutex abandoned, and its engine died with it (run_engine binds the engine's life to the
+    // worker), so the run that takes over the abandoned lock starts with no engine behind it.
+    struct worker_engine_lock {
+      HANDLE mutex = nullptr;
+      bool owned = false;
+      ~worker_engine_lock() {
+        if (mutex) {
+          if (owned) ReleaseMutex(mutex);
+          CloseHandle(mutex);
+        }
+      }
+    } engine_lock;
+    if (!selftest) {
+      engine_lock.mutex = CreateMutexW(nullptr, FALSE, L"Global\\FoundationSunshine-install-worker");
+      if (engine_lock.mutex) {
+        const DWORD wait = WaitForSingleObject(engine_lock.mutex, INFINITE);
+        engine_lock.owned = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+      }
+      if (!engine_lock.owned) {
+        // The one-engine guarantee cannot be had on this machine: the mutex could not be created
+        // or waited for. Refusing the install, with the reason in the run's own files, beats a
+        // second engine beside a running one and the exit code 5 that produces.
+        make_directory_tree(g_run.directory);
+        write_text_atomic(g_run.result, "{\"schema\":1,\"run\":\"" + id_utf8 + "\",\"state\":\"failed\",\"result_code\":102,\"message_key\":\"WorkerLockUnavailable\"" + installer_failure::result_fields(installer_failure::step::engine, 102) + "}\n");
+        append_event(g_run.events, "{\"schema\":1,\"run\":\"" + id_utf8 + "\",\"seq\":1,\"phase\":\"engine\",\"state\":\"failed\",\"result_code\":102,\"message_key\":\"WorkerLockUnavailable\"}\n");
+        return 102;
+      }
+    }
+    if (!make_directory_tree(g_run.directory) || (!selftest && !protect_run_directory(g_run.directory))) return 5;
     append_event(g_run.events, "{\"schema\":1,\"run\":\"" + id_utf8 +
                                  "\",\"seq\":1,\"phase\":\"worker\",\"state\":\"running\",\"result_code\":0,\"message_key\":\"WorkerStarted\"}\n");
     const std::wstring engine = g_run.directory + L"\\sunshine-engine.exe";

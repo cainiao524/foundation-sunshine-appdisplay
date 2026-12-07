@@ -139,7 +139,7 @@ namespace video {
       std::ostringstream out;
       out << "encoder=" << config::video.encoder << ";hevc=" << config::video.hevc_mode << ";av1=" << config::video.av1_mode
           << ";adapter=" << config::video.adapter_name << ";output=" << config::video.output_name << ";hdr_prep=" << config::video.hdr_prep
-          << ";target=" << config::video.capture_target;
+          << ";target=" << config::video.capture_target << ";amd_ltr_frames=" << config::video.amd.amd_ltr_frames;
       return out.str();
     }
 
@@ -1052,17 +1052,27 @@ namespace video {
       if (!device || !device->nvenc) return {};
 
       using decision_e = hdr_metadata::vivid_startup_gate_t::decision_e;
-      const auto gated = vivid_gate.observe(device->hdr_luminance_stats, std::chrono::steady_clock::now());
+      using dv_action_e = dolby_vision::rpu_injector_t::startup_action_e;
+      const auto now = std::chrono::steady_clock::now();
+      // Collect completed analysis before either gate observes it. DV 8.4 also
+      // uses HLG/Vivid, so both timeouts must advance before any hold returns.
+      if (dolby_vision_.startup_pending()) {
+        device->collect_hdr_luminance_stats();
+      }
+      const auto dv_action = dolby_vision_.prepare_frame(device->hdr_luminance_stats, now);
+      const auto gated = vivid_gate.observe(device->hdr_luminance_stats, now);
+      if (dv_action == dv_action_e::idr || dv_action == dv_action_e::timed_out) {
+        force_idr = true;
+      }
       if (gated.transition != hdr_metadata::vivid_startup_gate_t::transition_e::none) {
         // The stream's metadata content changes here, so the client needs a fresh
         // IDR rather than a P frame that references pre-transition pictures.
         force_idr = true;
         log_vivid_gate_transition("NVENC", gated.transition, vivid_gate, device->hdr_luminance_stats);
       }
-      if (gated.decision == decision_e::hold) {
-        // Keep converting capture frames so the asynchronous GPU analyzer can
-        // produce independent samples, but do not let the client see a plain-HLG
-        // IDR followed by a mid-stream transition into HDR Vivid.
+      if (gated.decision == decision_e::hold || dv_action == dv_action_e::hold) {
+        // Keep converting so the asynchronous analyzer advances, without
+        // sending a startup IDR before its dynamic metadata is ready.
         return { {}, frame_index, false, false };
       }
 
@@ -1194,14 +1204,22 @@ namespace video {
       if (!device || !device->amf) return {};
 
       using decision_e = hdr_metadata::vivid_startup_gate_t::decision_e;
-      const auto gated = vivid_gate.observe(device->hdr_luminance_stats, std::chrono::steady_clock::now());
+      using dv_action_e = dolby_vision::rpu_injector_t::startup_action_e;
+      const auto now = std::chrono::steady_clock::now();
+      if (dolby_vision_.startup_pending()) {
+        device->collect_hdr_luminance_stats();
+      }
+      const auto dv_action = dolby_vision_.prepare_frame(device->hdr_luminance_stats, now);
+      const auto gated = vivid_gate.observe(device->hdr_luminance_stats, now);
+      if (dv_action == dv_action_e::idr || dv_action == dv_action_e::timed_out) {
+        force_idr = true;
+      }
       if (gated.transition != hdr_metadata::vivid_startup_gate_t::transition_e::none) {
         force_idr = true;
         log_vivid_gate_transition("AMF", gated.transition, vivid_gate, device->hdr_luminance_stats);
       }
-      if (gated.decision == decision_e::hold) {
-        // Same reasoning as NVENC: keep converting so the analyzer converges, but
-        // do not let the client see plain HLG before the switch into Vivid.
+      if (gated.decision == decision_e::hold || dv_action == dv_action_e::hold) {
+        // Keep converting during preroll, as in the NVENC path.
         amf::amf_encoded_frame held;
         held.frame_index = frame_index;
         return held;
@@ -2660,7 +2678,16 @@ namespace video {
 
     // The RPU rides with the access unit it was generated for, matched by the
     // encoder's own frame index round trip — never by callback order.
+    const bool dv_startup = session.dolby_vision_.startup_pending();
+    if (dv_startup && !encoded_frame.idr) {
+      BOOST_LOG(error) << "NVENC: Dolby Vision startup output is not an IDR; requesting encoder recovery";
+      return -1;
+    }
     const bool dv_injected = session.dolby_vision_.inject(encoded_frame.frame_index, encoded_frame.data);
+    if (dv_startup && !dv_injected) {
+      BOOST_LOG(warning) << "NVENC: first Dolby Vision IDR has no RPU; using the base layer for this encoder session";
+      session.dolby_vision_.disable();
+    }
     session.report_dolby_vision_output(dv_injected);
 
     auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
@@ -2699,7 +2726,16 @@ namespace video {
 
     // AMF may return an older frame than the one submitted; the RPU splice
     // keys on the encoder's own output index, so pipeline lag cannot mismatch.
+    const bool dv_startup = session.dolby_vision_.startup_pending();
+    if (dv_startup && !encoded_frame.idr) {
+      BOOST_LOG(error) << "AMF: Dolby Vision startup output is not an IDR; requesting encoder recovery";
+      return -1;
+    }
     const bool dv_injected = session.dolby_vision_.inject(encoded_frame.frame_index, encoded_frame.data);
+    if (dv_startup && !dv_injected) {
+      BOOST_LOG(warning) << "AMF: first Dolby Vision IDR has no RPU; using the base layer for this encoder session";
+      session.dolby_vision_.disable();
+    }
     session.report_dolby_vision_output(dv_injected);
 
     auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
@@ -4522,6 +4558,7 @@ namespace video {
     const bool is_pyrowave = config.videoFormat == static_cast<int>(LI_PYROWAVE_VIDEO_FORMAT);
 #ifdef _WIN32
     bool pyrowave_gpu_disabled = false;
+    platf::pyrowave_windows::gpu_output_policy_t pyrowave_output {config.dynamic_hdr_format};
     bool pyrowave_session_is_gpu = false;
     bool pyrowave_fallback_reinit_pending = false;
     bool pyrowave_terminal_failure_pending = false;
@@ -4703,7 +4740,7 @@ namespace video {
         // These callbacks run after this branch ends. Copy branch-local
         // invariants; only the enclosing capture state may be referenced.
         session_factory = [&config, &display, &ref,
-                            &pyrowave_gpu_disabled, &pyrowave_session_is_gpu,
+                            &pyrowave_gpu_disabled, &pyrowave_session_is_gpu, &pyrowave_output,
                             &pyrowave_fallback_reinit_pending, &pyrowave_terminal_failure_pending,
                             pyrowave_packet_boundary,
                             pyrowave_frame_rate_num, pyrowave_frame_rate_den,
@@ -4714,7 +4751,7 @@ namespace video {
               auto gpu_session = platf::pyrowave_windows::make_gpu_encoder(
                 base_display, config, pyrowave_packet_boundary,
                 pyrowave_frame_rate_num,
-                pyrowave_frame_rate_den);
+                pyrowave_frame_rate_den, pyrowave_output);
               if (gpu_session) {
                 pyrowave_session_is_gpu = true;
                 return gpu_session;
@@ -4773,13 +4810,18 @@ namespace video {
           return cpu_session;
         };
         backend_failure_handler = [&ref, &shutdown_event,
-                                    &pyrowave_gpu_disabled, &pyrowave_session_is_gpu,
+                                    &pyrowave_gpu_disabled, &pyrowave_session_is_gpu, &pyrowave_output,
                                     &pyrowave_fallback_reinit_pending, &pyrowave_terminal_failure_pending,
                                     pyrowave_cpu_fallback_allowed]() {
           if (pyrowave_terminal_failure_pending) {
             pyrowave_terminal_failure_pending = false;
             BOOST_LOG(error) << "PyroWave backend initialization failed with no supported fallback; ending video session"sv;
             shutdown_event->raise(true);
+          }
+          else if (pyrowave_session_is_gpu && pyrowave_output.retry_with_fresh_gpu()) {
+            // An unsuccessful submission or fence wait may leave ownership unknown.
+            // The encode loop destroys this encoder before the factory creates fresh interop resources.
+            BOOST_LOG(warning) << "PyroWave GPU backend failed; retrying this stream with a fresh whole-frame GPU encoder"sv;
           }
           else if (pyrowave_session_is_gpu && !pyrowave_cpu_fallback_allowed) {
             pyrowave_session_is_gpu = false;
@@ -5435,7 +5477,9 @@ namespace video {
     }
 
     // If we already have a good encoder, check to see if another probe is required
-    if (!target && previous && !(previous->flags & ALWAYS_REPROBE) && !platf::needs_encoder_reenumeration()) {
+    const auto last_probe = probe_memo.last();
+    const auto options = probe_options_digest();
+    if (!target && previous && !(previous->flags & ALWAYS_REPROBE) && last_probe && last_probe->options == options && !platf::needs_encoder_reenumeration()) {
       BOOST_LOG(info) << "Using cached encoder validation results";
       probe_succeeded = true;
       encoder_status_valid.store(true, std::memory_order_release);
@@ -5516,7 +5560,7 @@ namespace video {
 #ifdef _WIN32
     fingerprint.gpus = platf::gpu_signature();
 #endif
-    fingerprint.options = probe_options_digest();
+    fingerprint.options = options;
     fingerprint.capture_backend = config::video.capture;
     fingerprint.probe_capture = probe_capture_override.value_or(std::string {});
     fingerprint.probe_display = probe_display_name;
@@ -5526,7 +5570,7 @@ namespace video {
       // are the ones of the last successful probe, its answer stands: nothing the probe measures has changed, and a probe is 1.7 s of driver work (and, before
       // snapshots, a window in which the encoder could be null for a session that was starting).
       const auto verdict = encoder_snapshot::decide_reuse(
-        previous != nullptr, previous && (previous->flags & ALWAYS_REPROBE), probe_memo.last(), fingerprint);
+        previous != nullptr, previous && (previous->flags & ALWAYS_REPROBE), last_probe, fingerprint);
       if (verdict == encoder_snapshot::reuse_e::reuse) {
         BOOST_LOG(info) << "Reusing the encoder probe result for ["sv << previous->name << "]: GPUs, options, capture backend and display state are unchanged"sv;
         probe_succeeded = true;
@@ -5700,7 +5744,8 @@ namespace video {
 
     auto &encoder = *selected;
 
-    last_encoder_probe_supported_ref_frames_invalidation = (encoder.flags & REF_FRAMES_INVALIDATION);
+    last_encoder_probe_supported_ref_frames_invalidation = supports_ref_frame_invalidation(
+      encoder.name, (encoder.flags & REF_FRAMES_INVALIDATION) != 0, config::video.amd.amd_ltr_frames);
     last_encoder_probe_supported_yuv444_for_codec[0] = encoder.h264[encoder_t::PASSED] &&
                                                        encoder.h264[encoder_t::YUV444];
     last_encoder_probe_supported_yuv444_for_codec[1] = encoder.hevc[encoder_t::PASSED] &&

@@ -52,6 +52,7 @@
 #include "file_handler.h"
 #include "file_mapping/file_mapping_http.h"
 #include "file_mapping/service.h"
+#include "file_transfer/file_transfer_http.h"
 #include "globals.h"
 #include "hdr/session_target.h"
 #include "http_util.h"
@@ -86,6 +87,9 @@
 #include "uuid.h"
 #include "video.h"
 #include "webhook/webhook.h"
+#ifdef _WIN32
+  #include "usb_stream_tunnel.h"
+#endif
 
 using json = nlohmann::json;
 
@@ -166,6 +170,28 @@ namespace nvhttp {
     const auto paired = find_paired_client(session.client_cert_uuid);
     session.client_name = client_family::session_client_name(session.client_name, paired ? std::string_view { paired->name } : std::string_view {});
   }
+
+#ifdef _WIN32
+  bool
+  bind_direct_usb_video(const req_https_t &request, rtsp_stream::launch_session_t &session, pt::ptree &tree) {
+    if (!config::nvhttp.usb_wired_streaming_enabled) return true;
+    const auto [first, last] = request->header.equal_range(std::string(usb_stream_tunnel::video_launch_header));
+    if (first == last) return true;
+
+    if (session.client_cert_uuid.empty() || !is_client_enabled(session.client_cert_uuid)) {
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "Direct USB video requires an enabled paired client");
+      return false;
+    }
+    if (std::next(first) == last) session.direct_usb_video = usb_stream_tunnel::claim_video(first->second);
+    if (!session.direct_usb_video) {
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Direct USB video token is invalid or expired");
+      return false;
+    }
+    return true;
+  }
+#endif
 
 #ifdef _WIN32
   int
@@ -713,6 +739,12 @@ namespace nvhttp {
     proc::proc.apply_app_display_profile(appid, *launch_session);
     launch_session->touch_family = request_is_touch_family(args, request->header);
 #ifdef _WIN32
+    if (!bind_direct_usb_video(request, *launch_session, tree)) {
+      tree.put("root.gamesession", 0);
+      return;
+    }
+#endif
+#ifdef _WIN32
     const auto touch_keyboard_intent = prepare_touch_keyboard(*launch_session);
 #endif
     hdr::resolve_session_target(*launch_session);
@@ -943,6 +975,12 @@ namespace nvhttp {
     proc::proc.apply_app_display_profile(current_appid, *launch_session);
     launch_session->touch_family = request_is_touch_family(args, request->header);
 #ifdef _WIN32
+    if (!bind_direct_usb_video(request, *launch_session, tree)) {
+      tree.put("root.resume", 0);
+      return;
+    }
+#endif
+#ifdef _WIN32
     const auto touch_keyboard_intent = prepare_touch_keyboard(*launch_session);
 #endif
     hdr::resolve_session_target(*launch_session);
@@ -1149,7 +1187,7 @@ namespace nvhttp {
       return false;
     };
 
-    file_mapping::service_t file_mapping_service;
+    auto &file_mapping_service = file_mapping::host_service();
     file_mapping::service_t::config_t file_mapping_config;
     file_mapping_config.bind_address = bind_address.empty() ? "0.0.0.0" : bind_address;
     file_mapping_config.port = config::nvhttp.file_mapping_port;
@@ -1157,7 +1195,28 @@ namespace nvhttp {
     file_mapping_config.private_key_file = config::nvhttp.pkey;
     file_mapping_config.mappings_json = config::nvhttp.file_mappings;
     file_mapping_config.authorize_client = is_client_paired;
+    file_mapping_config.authorization_for_client = pairing::session_authorization;
     file_mapping_service.start(std::move(file_mapping_config));
+
+#ifdef _WIN32
+    std::jthread usb_stream_tunnel_worker;
+    if (config::nvhttp.usb_wired_streaming_enabled) {
+      auto tunnel_address = bind_address;
+      if (tunnel_address.empty() || tunnel_address == "0.0.0.0") tunnel_address = "127.0.0.1";
+      if (tunnel_address == "::") tunnel_address = "::1";
+      usb_stream_tunnel_worker = std::jthread {
+        usb_stream_tunnel::run,
+        http::unique_id,
+        config::nvhttp.sunshine_name,
+        tunnel_address,
+        usb_stream_tunnel::ports_t { port_http, port_https, net::map_port(rtsp_stream::RTSP_SETUP_PORT),
+          net::map_port(stream::VIDEO_STREAM_PORT), net::map_port(stream::CONTROL_PORT),
+          net::map_port(stream::AUDIO_STREAM_PORT), net::map_port(stream::MIC_STREAM_PORT) },
+        [] { return uuid_util::uuid_t::generate().string(); }
+      };
+      BOOST_LOG(info) << "VoidLink USB streaming enabled"sv;
+    }
+#endif
 
     // USB forwarding requires explicit host opt-in. Credentials are generated
     // per service lifetime and delivered only over the paired HTTPS connection.
@@ -1179,6 +1238,7 @@ namespace nvhttp {
         tunnel_config.verify_client_cert = [](X509 *cert) {
           return pairing::verify_client_certificate(cert, false) == nullptr;
         };
+        tunnel_config.authorization_for_cert = pairing::session_authorization;
         // Optional USB forwarding must never claim a core TCP listener first.
         const auto tunnel_port = tunnel_config.port;
         const bool reserved_port = tunnel_port == port_http || tunnel_port == port_https ||
@@ -1305,6 +1365,8 @@ namespace nvhttp {
     // use the confighttp /api/v1/clipboard/* endpoints on loopback.
     https_server.resource["^/api/v1/clipboard/blob$"]["POST"] = clipboard_api::upload_blob;
     https_server.resource["^/api/v1/clipboard/blob/([A-Za-z0-9_\\-]{1,128})$"]["GET"] = clipboard_api::get_blob;
+    // Files copied with clipboard sync: downloads and chunk answers (src/file_transfer).
+    file_transfer_http::register_paired_routes(https_server);
 
     https_server.resource["^/api/v1/file-mapping/capability$"]["GET"] =
       [&](resp_https_t resp, req_https_t req) {

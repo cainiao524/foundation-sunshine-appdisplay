@@ -37,6 +37,7 @@ struct shell_state {
   std::vector<button_spec> specs;
   int frame_w = 0, frame_h = 0;
   HANDLE worker = nullptr;
+  bool run_starting = false;  // begin_install is between its start and S.worker being set: the elevation wait can re-enter it
   ULONGLONG start_tick = 0;
   ULONGLONG opening_since = 0;
   int hover_id = 0;
@@ -167,9 +168,6 @@ refresh_environment() {
       set(S.window, 20, &dark, sizeof(dark));
       const COLORREF caption = RGB(S.pal.page.GetR(), S.pal.page.GetG(), S.pal.page.GetB());
       set(S.window, 35, &caption, sizeof(caption));
-      // Authority: installer-ms-dwm-window-attributes-20261107 and installer-ms-custom-frame-20261107.
-      const DWORD corners = 2;  // DWMWCP_ROUND, retained as a value for older SDK headers.
-      set(S.window, 33, &corners, sizeof(corners));
     }
   }
 }
@@ -972,6 +970,13 @@ component_list() {
 
 void
 begin_install() {
+  if (S.worker || S.run_starting) return;  // a run is already in flight or being started: a repeated trigger (a double click, a second press) must not start a second engine beside it
+  // The elevation wait of ShellExecuteExW below can still dispatch messages, and a second press
+  // re-enters here before S.worker exists: the marker covers that window, S.worker the run itself.
+  S.run_starting = true;
+  struct starting_reset {
+    ~starting_reset() { S.run_starting = false; }
+  } starting_guard;
   if (g_choosing_dir) return;  // the folder picker is open: the folder is not chosen yet, and an install now would use the one from before
   // Keep the engine's explicit component list safe even if an old UI or the select-all action re-enabled a component after the page was drawn.
   apply_os_limits(S.v);
@@ -1104,6 +1109,10 @@ finish_run(const std::string &result_json, DWORD fallback_code) {
   }
   else {
     S.v.failure = fail_kind::generic;
+    // The silent engine writes why it refused to initialize into its log: surface a known
+    // blocker (the old NSIS Sunshine refusal) as its own failure kind.
+    const std::string inno_log = read_file(g_run.directory + L"\\inno.log");
+    if (inno_log.find("Old NSIS Sunshine detected") != std::string::npos) S.v.failure = fail_kind::old_nsis;
     go(pg::failed);
   }
 }
@@ -1798,8 +1807,13 @@ shell_main() {
   window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   window_class.lpszClassName = kWindowClass;
   RegisterClassW(&window_class);
+  // No WS_SYSMENU/WS_MINIMIZEBOX: the system forces WS_CAPTION onto a window that
+  // asks for them, and that caption is what paints the ghost title bar when the
+  // window is deactivated (WM_NCCALCSIZE already returns the full client area,
+  // and the composed title below draws its own minimize and close controls, which
+  // use ShowWindow/SendMessage directly and do not need the system menu).
   HWND window = CreateWindowExW(WS_EX_APPWINDOW, kWindowClass, kWindowTitle,
-    WS_OVERLAPPED | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600,
+    WS_OVERLAPPED, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600,
     nullptr, nullptr, window_class.hInstance, nullptr);
   if (!window) return 1;
   S.scale = fitting_scale(window_scale(window));

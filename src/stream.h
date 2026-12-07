@@ -5,6 +5,7 @@
 #pragma once
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -45,6 +46,16 @@ namespace stream {
     std::chrono::steady_clock::time_point presentation_time,
     std::chrono::steady_clock::time_point epoch);
 
+  /**
+   * @brief Largest encoded frame, in bytes, that the RS wire layout can plan at this packet size.
+   *
+   * videoBroadcastThread drops a frame whose data packets exceed
+   * video_fec::max_data_shards_per_frame, and that count is
+   * ceil((frame + short frame header) / (packetsize - sizeof(NV_VIDEO_PACKET))).
+   */
+  std::size_t
+  max_encodable_frame_bytes(int packetsize) noexcept;
+
   struct session_t;
   struct config_t {
     audio::config_t audio;
@@ -54,6 +65,7 @@ namespace stream {
     int minRequiredFecPackets;
     std::shared_ptr<video_fec::controller_t> fec_control;
     bool fec_feedback = false;
+    bool video_ccfb = false;  ///< Negotiated RFC 8888 feedback on the encrypted control channel.
     bool endpoint_auto_refresh = false;
     int mlFeatureFlags;
     /// ds5::control_extension::mask_* directions the client offered in x-ml-general.ds5Extensions.
@@ -171,7 +183,7 @@ namespace stream {
      * @param require_no_video_session 是否要求任务执行时仍没有视频会话和待处理的 RTSP 票据。
      */
     void
-    request_global_cancel(std::string_view source, bool require_no_video_session = false);
+    request_global_cancel(std::string_view source, bool require_no_video_session = false, bool terminate_app = true);
 
     /**
      * @brief Send dynamic parameter change event to a specific client session.

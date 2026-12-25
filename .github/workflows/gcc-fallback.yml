@@ -50,7 +50,7 @@ jobs:
           gh run watch "$run_id" --repo "$REPOSITORY" --interval 60 --exit-status
 
       - name: Open or update the tracking issue
-        if: failure()
+        if: failure() && github.event.repository.has_issues == true
         env:
           RUN_ID: ${{ steps.build.outputs.run_id }}
         run: |
@@ -67,7 +67,7 @@ jobs:
           fi
 
       - name: Close the tracking issue
-        if: success()
+        if: success() && github.event.repository.has_issues == true
         run: |
           set -euo pipefail
           number="$(gh issue list --repo "$REPOSITORY" --label gcc-fallback --state open --json number --jq '.[0].number' 2>/dev/null || true)"
